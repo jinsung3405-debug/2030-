@@ -1,0 +1,1040 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useState, useEffect } from 'react';
+import {
+  Sparkles,
+  Package,
+  RotateCw,
+  Trash2,
+  Activity,
+  CheckCircle2,
+  AlertTriangle,
+  XCircle,
+  Layout,
+  Info,
+  ChevronRight,
+  Download,
+  Copy,
+  Brain,
+  HelpCircle,
+  ExternalLink,
+  MapPin,
+  Maximize2
+} from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
+import {
+  AVAILABLE_FURNITURE,
+  PRESETS,
+  SCALE,
+  ROOM_SIZE_PX,
+  DOOR_BOUNDS,
+  WINDOW_BOUNDS,
+  getRotatedSize,
+  isOverlapping,
+  analyzeSpace,
+  generateSingleFileHTML,
+  doesSegmentIntersectRect
+} from './data';
+import { PlacedFurniture, SpaceAnalysis } from './types';
+
+export default function App() {
+  // 1. 상태 정의 (State Management)
+  const [placedItems, setPlacedItems] = useState<PlacedFurniture[]>(PRESETS[0].items);
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'builder' | 'export'>('builder');
+
+  // 드래그 관련 상태 (Interactive dragging within canvas)
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
+
+  // AI 프롬프트 및 컨설팅 상태 (Gemini AI API)
+  const [vibePrompt, setVibePrompt] = useState('');
+  const [isGeneratingLayout, setIsGeneratingLayout] = useState(false);
+  const [aiFeedback, setAiFeedback] = useState<string>('');
+  const [isEvaluating, setIsEvaluating] = useState(false);
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
+
+  // 알림 기능 (Notifications)
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // 2. 실시간 공간 분석 수행 (Real-time analysis on item movement)
+  const analysis: SpaceAnalysis = analyzeSpace(placedItems);
+
+  // 3. 드래그 이동 리스너 등록 (Global mouse tracking during item drag inside canvas)
+  useEffect(() => {
+    const handleGlobalMouseMove = (e: MouseEvent) => {
+      if (!draggedId) return;
+      const item = placedItems.find(i => i.id === draggedId);
+      if (!item) return;
+
+      const rect = document.getElementById('room-canvas-container')?.getBoundingClientRect();
+      if (!rect) return;
+
+      let newX = e.clientX - rect.left - dragOffset.x;
+      let newY = e.clientY - rect.top - dragOffset.y;
+
+      // 회전을 고려한 실제 물리적 크기 구하기
+      const actualSize = getRotatedSize(item.width, item.height, item.rotation);
+
+      // [가장 중요 - 벽 뚫기 방지 경계 제한 로직]
+      newX = Math.max(0, Math.min(ROOM_SIZE_PX - actualSize.w, newX));
+      newY = Math.max(0, Math.min(ROOM_SIZE_PX - actualSize.h, newY));
+
+      // 1px 단위 그리드 연산 정렬
+      newX = Math.round(newX);
+      newY = Math.round(newY);
+
+      setPlacedItems(prev =>
+        prev.map(i => (i.id === draggedId ? { ...i, x: newX, y: newY } : i))
+      );
+    };
+
+    const handleGlobalMouseUp = () => {
+      setDraggedId(null);
+    };
+
+    if (draggedId) {
+      window.addEventListener('mousemove', handleGlobalMouseMove);
+      window.addEventListener('mouseup', handleGlobalMouseUp);
+    }
+
+    return () => {
+      window.removeEventListener('mousemove', handleGlobalMouseMove);
+      window.removeEventListener('mouseup', handleGlobalMouseUp);
+    };
+  }, [draggedId, dragOffset, placedItems]);
+
+  // Toast auto-dismiss
+  useEffect(() => {
+    if (toastMessage) {
+      const timer = setTimeout(() => setToastMessage(null), 3000);
+      return () => clearTimeout(timer);
+    }
+  }, [toastMessage]);
+
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+  };
+
+  // 4. 가구 추가 로직 (Add furniture from catalog)
+  const handleAddFurniture = (typeId: string) => {
+    const type = AVAILABLE_FURNITURE.find(f => f.id === typeId);
+    if (!type) return;
+
+    const sizeW = Math.round(type.width * SCALE);
+    const sizeH = Math.round(type.height * SCALE);
+
+    // 가구가 중앙에 알맞게 소환되도록 하며, 벽을 넘지 않게 조정
+    const initialX = Math.max(0, Math.min(ROOM_SIZE_PX - sizeW, 150 - Math.round(sizeW / 2)));
+    const initialY = Math.max(0, Math.min(ROOM_SIZE_PX - sizeH, 150 - Math.round(sizeH / 2)));
+
+    const newItem: PlacedFurniture = {
+      id: `placed-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      typeId: type.id,
+      name: type.name,
+      x: initialX,
+      y: initialY,
+      width: sizeW,
+      height: sizeH,
+      rotation: 0,
+      color: type.color
+    };
+
+    setPlacedItems(prev => [...prev, newItem]);
+    setSelectedItemId(newItem.id);
+    showToast(`방 안에 '${type.name}' 가구가 새로 추가되었습니다!`);
+  };
+
+  // 5. 드래그앤드롭 라이브러리 연동 (HTML5 drag & drop to drop furniture directly)
+  const handleDropFromLibrary = (e: React.DragEvent) => {
+    e.preventDefault();
+    const typeId = e.dataTransfer.getData('text/plain');
+    const type = AVAILABLE_FURNITURE.find(f => f.id === typeId);
+    if (!type) return;
+
+    const rect = document.getElementById('room-canvas-container')?.getBoundingClientRect();
+    if (!rect) return;
+
+    const sizeW = Math.round(type.width * SCALE);
+    const sizeH = Math.round(type.height * SCALE);
+
+    // 드롭 좌표를 룸 캔버스 중심에 정렬
+    let dropX = Math.round(e.clientX - rect.left - sizeW / 2);
+    let dropY = Math.round(e.clientY - rect.top - sizeH / 2);
+
+    // [경계제한 적용] 방 바깥으로 넘어가지 못하도록 clamping
+    dropX = Math.max(0, Math.min(ROOM_SIZE_PX - sizeW, dropX));
+    dropY = Math.max(0, Math.min(ROOM_SIZE_PX - sizeH, dropY));
+
+    const newItem: PlacedFurniture = {
+      id: `placed-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      typeId: type.id,
+      name: type.name,
+      x: dropX,
+      y: dropY,
+      width: sizeW,
+      height: sizeH,
+      rotation: 0,
+      color: type.color
+    };
+
+    setPlacedItems(prev => [...prev, newItem]);
+    setSelectedItemId(newItem.id);
+    showToast(`드래그하여 '${type.name}' 배치를 완료했습니다.`);
+  };
+
+  // 6. 가구 회전 로직 (Rotate selected item in 90 degree increments)
+  const handleRotateSelected = () => {
+    if (!selectedItemId) return;
+    setPlacedItems(prev =>
+      prev.map(item => {
+        if (item.id !== selectedItemId) return item;
+
+        const newRotation = (item.rotation + 90) % 360;
+        const rotatedSize = getRotatedSize(item.width, item.height, newRotation);
+
+        // 회전 후 방 우측/하단 경계를 벗어날 경우 좌표를 안쪽으로 교정
+        let adjustedX = item.x;
+        let adjustedY = item.y;
+
+        if (adjustedX + rotatedSize.w > ROOM_SIZE_PX) {
+          adjustedX = ROOM_SIZE_PX - rotatedSize.w;
+        }
+        if (adjustedY + rotatedSize.h > ROOM_SIZE_PX) {
+          adjustedY = ROOM_SIZE_PX - rotatedSize.h;
+        }
+
+        return {
+          ...item,
+          rotation: newRotation,
+          x: Math.max(0, adjustedX),
+          y: Math.max(0, adjustedY)
+        };
+      })
+    );
+    showToast('가구를 90도 회전 시켰습니다.');
+  };
+
+  // 7. 가구 삭제 (Delete selected item)
+  const handleDeleteSelected = () => {
+    if (!selectedItemId) return;
+    const item = placedItems.find(i => i.id === selectedItemId);
+    if (item) {
+      setPlacedItems(prev => prev.filter(i => i.id !== selectedItemId));
+      setSelectedItemId(null);
+      showToast(`'${item.name}'가 방에서 제거되었습니다.`);
+    }
+  };
+
+  // 8. 전문가 템플릿(프리셋) 불러오기
+  const handleLoadPreset = (index: number) => {
+    setPlacedItems(PRESETS[index].items);
+    setSelectedItemId(null);
+    showToast(`🍃 '${PRESETS[index].name}' 배치를 불러왔습니다.`);
+  };
+
+  // 9. AI Vibe Layout: 자연어 공간 코딩 연동 (Gemini API /api/vibe-layout)
+  const handleVibeLayoutSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vibePrompt.trim()) return;
+
+    setIsGeneratingLayout(true);
+    setErrorNotice(null);
+
+    try {
+      const response = await fetch('/api/vibe-layout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: vibePrompt }),
+      });
+
+      const data = await response.json();
+      if (response.ok && data.success && Array.isArray(data.items)) {
+        // 성공적으로 불러온 가구 배치 리스트 세팅
+        setPlacedItems(data.items);
+        setSelectedItemId(null);
+        showToast('🚀 AI가 자연어를 코드로 변환해 완벽한 가구 배치 레이아웃을 완성했습니다!');
+      } else {
+        throw new Error(data.error || '공간 코딩 처리에 실패했습니다.');
+      }
+    } catch (err: any) {
+      console.error(err);
+      setErrorNotice(err.message || 'AI 연결 오류가 발생했습니다.');
+      showToast('⚠️ AI 자동 배치는 서버 Secrets에 GEMINI_API_KEY가 추가되어야 사용 가능합니다.');
+    } finally {
+      setIsGeneratingLayout(false);
+    }
+  };
+
+  // 10. AI 공간 컨설팅 피드백 받기 (Gemini API /api/evaluate)
+  const handleEvaluateLayout = async () => {
+    if (placedItems.length === 0) {
+      showToast('가구를 한 개 이상 배치한 후에 평가를 진행해 주세요!');
+      return;
+    }
+
+    setIsEvaluating(true);
+    setErrorNotice(null);
+    setAiFeedback('');
+
+    try {
+      const response = await fetch('/api/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: placedItems }),
+      });
+
+      const data = await response.json();
+      if (response.ok && data.success && data.feedback) {
+        setAiFeedback(data.feedback);
+        showToast('📝 인공지능 공간 코디네이터가 맞춤식 미래 주거 평가를 남겼습니다!');
+      } else {
+        throw new Error(data.error || '분석 정보를 가져오지 못했습니다.');
+      }
+    } catch (err: any) {
+      console.error(err);
+      setErrorNotice(err.message || '인공지능 분석 연동 실패');
+      showToast('⚠️ AI 평가 기능을 사용하려면 Secrets에 GEMINI_API_KEY 설정이 필요합니다.');
+    } finally {
+      setIsEvaluating(false);
+    }
+  };
+
+  // 11. 템플릿 코드 파일 클립보드 복사 및 다운로드
+  const singleHtmlCode = generateSingleFileHTML(placedItems);
+
+  const handleCopyCode = () => {
+    navigator.clipboard.writeText(singleHtmlCode);
+    showToast('📋 복사 완료! 학교 실습 서버나 웹 브라우저에서 즉시 실행이 가능합니다.');
+  };
+
+  const handleDownloadFile = () => {
+    const blob = new Blob([singleHtmlCode], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = '2035_미래_주거_공간_시뮬레이터.html';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    showToast('💾 시뮬레이터 HTML 단일 파일 다운로드가 완료되었습니다!');
+  };
+
+  // 12. 동선 벡터 패스 연산용 좌표 수집
+  const getCirculationPaths = () => {
+    const paths = [];
+    const doorX = 150;
+    const doorY = 290;
+    const windowX = 150;
+    const windowY = 10;
+
+    // A. Door ➔ Bed (귀가 후 수면 동선)
+    const bed = placedItems.find(i => i.typeId === 'f-bed');
+    if (bed) {
+      const size = getRotatedSize(bed.width, bed.height, bed.rotation);
+      const cx = bed.x + size.w / 2;
+      const cy = bed.y + size.h / 2;
+
+      let isBlocked = false;
+      placedItems.forEach(item => {
+        if (item.id === bed.id) return;
+        const oSize = getRotatedSize(item.width, item.height, item.rotation);
+        if (doesSegmentIntersectRect(doorX, doorY, cx, cy, item.x, item.y, oSize.w, oSize.h)) {
+          isBlocked = true;
+        }
+      });
+
+      paths.push({
+        id: 'door-to-bed',
+        name: '귀가 후 취침 (Door ➔ Bed)',
+        x1: doorX, y1: doorY, x2: cx, y2: cy,
+        isBlocked,
+        color: isBlocked ? 'stroke-rose-500' : 'stroke-cyan-400'
+      });
+    }
+
+    // B. Door ➔ Desk (귀가 후 학습 동선)
+    const desk = placedItems.find(i => i.typeId === 'f-desk');
+    if (desk) {
+      const size = getRotatedSize(desk.width, desk.height, desk.rotation);
+      const cx = desk.x + size.w / 2;
+      const cy = desk.y + size.h / 2;
+
+      let isBlocked = false;
+      placedItems.forEach(item => {
+        if (item.id === desk.id) return;
+        const oSize = getRotatedSize(item.width, item.height, item.rotation);
+        if (doesSegmentIntersectRect(doorX, doorY, cx, cy, item.x, item.y, oSize.w, oSize.h)) {
+          isBlocked = true;
+        }
+      });
+
+      paths.push({
+        id: 'door-to-desk',
+        name: '귀가 후 독서/공부 (Door ➔ Desk)',
+        x1: doorX, y1: doorY, x2: cx, y2: cy,
+        isBlocked,
+        color: isBlocked ? 'stroke-rose-500' : 'stroke-indigo-400'
+      });
+    }
+
+    // C. Bed ➔ Window (아침 일과/환기 동선)
+    if (bed) {
+      const size = getRotatedSize(bed.width, bed.height, bed.rotation);
+      const cx = bed.x + size.w / 2;
+      const cy = bed.y + size.h / 2;
+
+      let isBlocked = false;
+      placedItems.forEach(item => {
+        if (item.id === bed.id) return;
+        const oSize = getRotatedSize(item.width, item.height, item.rotation);
+        if (doesSegmentIntersectRect(cx, cy, windowX, windowY, item.x, item.y, oSize.w, oSize.h)) {
+          isBlocked = true;
+        }
+      });
+
+      paths.push({
+        id: 'bed-to-window',
+        name: '실내 아침 환기 (Bed ➔ Window)',
+        x1: cx, y1: cy, x2: windowX, y2: windowY,
+        isBlocked,
+        color: isBlocked ? 'stroke-rose-500' : 'stroke-emerald-400'
+      });
+    }
+
+    return paths;
+  };
+
+  const currentPaths = getCirculationPaths();
+
+  return (
+    <div className="min-h-screen bg-[#0f172a] text-slate-50 font-sans antialiased overflow-x-hidden selection:bg-sky-500/30 selection:text-sky-200">
+      
+      {/* 🚀 우주선 스타일 최첨단 헤더 */}
+      <header className="relative border-b border-white/10 bg-[#1e293b]/50 px-4 py-5 backdrop-blur-md">
+        <div className="max-w-7xl mx-auto flex flex-col md:flex-row items-center justify-between gap-4">
+          
+          <div className="flex items-center gap-3">
+            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-sky-500/10 border border-sky-500/30 text-sky-400 shadow-[0_0_15px_rgba(56,189,248,0.2)]">
+              <Sparkles className="h-6 w-6 animate-pulse" />
+            </div>
+            <div>
+              <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-sky-400 text-slate-900 text-[10px] font-bold tracking-wider uppercase mb-1">
+                Future Home 2035
+              </div>
+              <h1 className="text-2xl font-extrabold tracking-tight text-white">
+                Vibe Coding <span className="text-sky-400 font-bold tracking-tight">미래 주거 설계</span>
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setActiveTab('builder')}
+              className={`px-4 py-2 rounded-lg text-xs font-semibold tracking-wide transition flex items-center gap-1.5 cursor-pointer ${
+                activeTab === 'builder'
+                  ? 'bg-sky-500/10 border border-sky-400/40 text-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.15)]'
+                  : 'bg-slate-900/60 border border-white/5 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Layout className="w-3.5 h-3.5" /> 시뮬레이터 설계실
+            </button>
+            <button
+              onClick={() => setActiveTab('export')}
+              className={`px-4 py-2 rounded-lg text-xs font-semibold tracking-wide transition flex items-center gap-1.5 cursor-pointer ${
+                activeTab === 'export'
+                  ? 'bg-sky-500/10 border border-sky-400/40 text-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.15)]'
+                  : 'bg-slate-900/60 border border-white/5 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Download className="w-3.5 h-3.5" /> 독립형 HTML 다운로드
+            </button>
+          </div>
+
+        </div>
+      </header>
+
+      {/* 실시간 피드백 토스트 알림 */}
+      <AnimatePresence>
+        {toastMessage && (
+          <motion.div
+            initial={{ opacity: 0, y: 15 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -15 }}
+            className="fixed top-20 right-6 z-50 px-4 py-3 bg-[#1e293b] border border-sky-400/40 rounded-xl text-xs text-sky-300 flex items-center gap-2 shadow-[0_4px_20px_rgba(0,0,0,0.5)] backdrop-blur-md"
+          >
+            <Sparkles className="w-3.5 h-3.5 animate-bounce" />
+            <span>{toastMessage}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <main className="max-w-7xl mx-auto px-4 py-8">
+        
+        {activeTab === 'builder' ? (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+            
+            {/* ========================================================
+                좌측 컬럼: 가구 라이브러리 & 자연어 공간 코딩 (4 Cols)
+                ======================================================== */}
+            <div className="lg:col-span-4 flex flex-col gap-6">
+              
+              {/* 자연어 공간 코딩 (Vibe Coding) */}
+              <div className="relative overflow-hidden bg-[#1e293b]/30 border border-white/10 rounded-2xl p-5 shadow-lg">
+                <div className="absolute top-0 right-0 w-32 h-32 bg-sky-500/5 rounded-full blur-2xl pointer-events-none"></div>
+                <div className="absolute bottom-0 left-0 w-24 h-24 bg-sky-500/5 rounded-full blur-2xl pointer-events-none"></div>
+
+                <div className="flex items-center gap-2 mb-3">
+                  <div className="p-1.5 rounded-lg bg-sky-500/10 border border-sky-500/20 text-sky-400">
+                    <Brain className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-100">AI 자연어 공간 코딩 (Vibe Code)</h2>
+                    <p className="text-[10px] text-slate-400">학생들의 상상을 완벽한 가구 배치 수치로 변환합니다.</p>
+                  </div>
+                </div>
+
+                <form onSubmit={handleVibeLayoutSubmit} className="space-y-3">
+                  <textarea
+                    value={vibePrompt}
+                    onChange={(e) => setVibePrompt(e.target.value)}
+                    placeholder="예: 창문 바로 아래 스마트 침대를 가로로 배치해주고, 무중력 의자는 문 왼쪽에, 책상은 침대 맞은편에 나란히 놓아줘."
+                    className="w-full h-24 rounded-xl border border-white/10 bg-[#0f172a] p-3 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-sky-500/40 focus:ring-1 focus:ring-sky-500/20 transition resize-none leading-relaxed"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[9px] text-slate-500">
+                      * GEMINI AI가 실시간으로 수치를 시뮬레이션합니다.
+                    </span>
+                    <button
+                      type="submit"
+                      disabled={isGeneratingLayout || !vibePrompt.trim()}
+                      className="px-3.5 py-1.5 rounded-lg text-xs font-bold bg-sky-400 hover:bg-sky-300 disabled:bg-slate-800 disabled:text-slate-500 text-[#0f172a] flex items-center gap-1.5 cursor-pointer transition shadow-[0_2px_8px_rgba(56,189,248,0.2)]"
+                    >
+                      {isGeneratingLayout ? (
+                        <>
+                          <div className="w-3 h-3 border-2 border-slate-950 border-t-transparent rounded-full animate-spin"></div>
+                          공간 코딩 중...
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="w-3.5 h-3.5" /> 자동 공간 코딩 실행
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </form>
+
+                {/* 빠른 자연어 프리셋 가이드 */}
+                <div className="mt-4 border-t border-white/10 pt-3">
+                  <div className="text-[10px] font-bold text-slate-400 mb-1.5 flex items-center gap-1">
+                    <HelpCircle className="w-3 h-3 text-sky-400" /> 추천 프롬프트 키워드:
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {[
+                      '침대를 창가 옆으로 회전 배치해줘',
+                      '공부와 보행 중심의 미니멀 원룸 구조',
+                      '가장 넓게 쓰게 가구를 테두리로 밀어줘',
+                    ].map((samplePrompt) => (
+                      <button
+                        key={samplePrompt}
+                        onClick={() => setVibePrompt(samplePrompt)}
+                        className="text-[10px] bg-slate-800 hover:bg-slate-700 text-slate-300 border border-white/5 px-2 py-1 rounded-md transition cursor-pointer"
+                      >
+                        "{samplePrompt}"
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* 미래 가구 라이브러리 카드 리스트 */}
+              <div className="bg-[#1e293b]/30 border border-white/10 rounded-2xl p-5 shadow-sm">
+                <div className="flex items-center justify-between mb-3.5">
+                  <h2 className="text-sm font-bold text-slate-200 flex items-center gap-2">
+                    <Package className="w-4 h-4 text-sky-400" /> 미래형 가구 리스트
+                  </h2>
+                  <span className="text-[10px] text-sky-400 font-mono">1m = 100px 비율</span>
+                </div>
+                <p className="text-[11px] text-slate-400 mb-4 leading-relaxed">
+                  원하는 미래 기술 가구를 클릭하거나 방 안으로 <strong>드래그&드롭</strong>하여 자유롭게 배치해 보세요:
+                </p>
+
+                <div className="flex flex-col gap-3 max-h-[360px] overflow-y-auto pr-1">
+                  {AVAILABLE_FURNITURE.map((furniture) => {
+                    // Match icons
+                    const renderCardIcon = () => {
+                      switch (furniture.category) {
+                        case 'sleep': return '🛏️';
+                        case 'study': return '💻';
+                        case 'store': return '📦';
+                        case 'relax': return '🛋️';
+                        case 'eco': return '🌱';
+                        default: return '📐';
+                      }
+                    };
+
+                    return (
+                      <div
+                        key={furniture.id}
+                        draggable
+                        onDragStart={(e) => {
+                          e.dataTransfer.setData('text/plain', furniture.id);
+                        }}
+                        onClick={() => handleAddFurniture(furniture.id)}
+                        className="group relative flex items-start gap-3 p-3 bg-white/5 hover:bg-sky-500/15 border border-white/10 hover:border-sky-400 rounded-xl cursor-grab active:cursor-grabbing transition"
+                      >
+                        <div className="text-xl p-1.5 rounded-lg bg-[#0f172a]">
+                          {renderCardIcon()}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-xs font-bold text-slate-200 group-hover:text-sky-300 transition truncate">
+                              {furniture.name}
+                            </span>
+                            <span className="text-[9px] font-mono text-sky-400 shrink-0 bg-sky-500/10 px-1.5 py-0.5 rounded-md">
+                              {furniture.width}m × {furniture.height}m
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-slate-400 mt-1 leading-normal truncate">
+                            {furniture.description}
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 전문가 가구 레이아웃 프리셋 */}
+              <div className="bg-[#1e293b]/30 border border-white/10 rounded-2xl p-4">
+                <h3 className="text-xs font-bold text-slate-400 flex items-center gap-1.5 mb-3">
+                  <Layout className="w-3.5 h-3.5 text-sky-400" /> 교사 권장 레이아웃 예시
+                </h3>
+                <div className="grid grid-cols-1 gap-2">
+                  {PRESETS.map((preset, idx) => (
+                    <button
+                      key={preset.name}
+                      onClick={() => handleLoadPreset(idx)}
+                      className="text-left p-2.5 rounded-xl border border-white/5 hover:border-sky-400 bg-white/5 hover:bg-sky-500/10 transition flex items-center justify-between cursor-pointer"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-bold text-slate-200 truncate">{preset.name}</div>
+                        <div className="text-[9px] text-slate-400 truncate mt-0.5">{preset.description}</div>
+                      </div>
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0 ml-1" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+            </div>
+
+            {/* ========================================================
+                중앙 및 우측 컬럼: 방 캔버스 영역 & 실시간 분석 (8 Cols)
+                ======================================================== */}
+            <div className="lg:col-span-8 grid grid-cols-1 md:grid-cols-12 gap-8">
+              
+              {/* 중앙: 3m x 3m 룸 캔버스 (7 Cols) */}
+              <div className="md:col-span-7 flex flex-col items-center">
+                
+                {/* 룸 캔버스 테두리 감싸는 디스플레이 하우징 */}
+                <div className="relative w-[345px] h-[345px] bg-[#1e293b]/40 border border-white/10 rounded-3xl flex items-center justify-center shadow-2xl p-5">
+                  
+                  {/* 방 바깥 보행 치수 가이드 라인 라벨 */}
+                  <div className="absolute -top-7 left-1/2 -translate-x-1/2 text-[10px] font-mono text-slate-400 flex items-center gap-1 bg-[#0f172a] px-2 py-0.5 rounded-full border border-white/10">
+                    <span>환기창 방향 (가로 3.0m)</span>
+                  </div>
+                  <div className="absolute -bottom-7 left-1/2 -translate-x-1/2 text-[10px] font-mono text-slate-400 flex items-center gap-1 bg-[#0f172a] px-2 py-0.5 rounded-full border border-white/10">
+                    <span>출입현관 방향 (가로 3.0m)</span>
+                  </div>
+                  <div className="absolute -left-7 top-1/2 -translate-y-1/2 -rotate-90 text-[10px] font-mono text-slate-400 bg-[#0f172a] px-2 py-0.5 rounded-full border border-white/10">
+                    세로 3.0m
+                  </div>
+
+                  {/* 300px x 300px 실제 작업 룸 격자 캔버스 */}
+                  <div
+                    id="room-canvas-container"
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={handleDropFromLibrary}
+                    className="relative w-[300px] h-[300px] bg-[#1e293b] border-2 border-sky-400 rounded-lg overflow-visible shadow-[0_0_40px_rgba(56,189,248,0.2)]"
+                    style={{
+                      backgroundImage: 'linear-gradient(rgba(255,255,255,0.05) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.05) 1px, transparent 1px)',
+                      backgroundSize: '20px 20px'
+                    }}
+                  >
+                    
+                    {/* 격자 무늬 가이드 그리드선 (100px = 1m 경계) */}
+                    <div className="absolute inset-0 pointer-events-none">
+                      <div className="absolute left-[100px] top-0 bottom-0 border-l border-white/10 border-dashed"></div>
+                      <div className="absolute left-[200px] top-0 bottom-0 border-l border-white/10 border-dashed"></div>
+                      <div className="absolute top-[100px] left-0 right-0 border-t border-white/10 border-dashed"></div>
+                      <div className="absolute top-[200px] left-0 right-0 border-t border-white/10 border-dashed"></div>
+                    </div>
+
+                    {/* 고정 요소 1: 상단 창문 모듈 (90px ~ 210px) */}
+                    <div className="absolute -top-[5px] left-[90px] w-[120px] h-[10px] bg-sky-400 border border-sky-200 rounded-full shadow-[0_0_12px_rgba(56,189,248,0.7)] flex items-center justify-center z-40 pointer-events-none">
+                      <span className="text-[7px] font-black text-slate-950 uppercase tracking-widest scale-90">FUTURE WINDOW (창문)</span>
+                    </div>
+
+                    {/* 고정 요소 2: 하단 현관 출입문 모듈 (110px ~ 190px) */}
+                    <div className="absolute -bottom-[5px] left-[110px] w-[80px] h-[10px] bg-amber-400 border border-amber-200 rounded-full shadow-[0_0_12px_rgba(245,158,11,0.7)] flex items-center justify-center z-40 pointer-events-none">
+                      <span className="text-[7px] font-black text-slate-950 uppercase tracking-widest scale-90">ROOM DOOR (출입문)</span>
+                    </div>
+
+                    {/* 실시간 동선 패스 시각화 SVG 레이어 */}
+                    <svg className="absolute inset-0 w-full h-full pointer-events-none z-10 overflow-visible">
+                      {currentPaths.map((p) => (
+                        <g key={p.id}>
+                           {/* 백그라운드 어두운 라인 */}
+                          <line
+                            x1={p.x1}
+                            y1={p.y1}
+                            x2={p.x2}
+                            y2={p.y2}
+                            stroke="#000"
+                            strokeWidth="4"
+                            strokeLinecap="round"
+                            opacity="0.3"
+                          />
+                          {/* 메인 동선 라인 */}
+                          <line
+                            x1={p.x1}
+                            y1={p.y1}
+                            x2={p.x2}
+                            y2={p.y2}
+                            className={p.isBlocked ? '' : 'animate-[march_1s_linear_infinite]'}
+                            stroke={p.isBlocked ? '#f43f5e' : p.id === 'door-to-bed' ? '#38bdf8' : p.id === 'door-to-desk' ? '#818cf8' : '#34d399'}
+                            strokeWidth={p.isBlocked ? '2' : '3'}
+                            strokeDasharray={p.isBlocked ? '4,4' : '6,3'}
+                            strokeLinecap="round"
+                            style={p.isBlocked ? {} : { strokeDashoffset: 10 }}
+                          />
+                          {/* 출발지 서클 노드 */}
+                          <circle cx={p.x1} cy={p.y1} r="4.5" fill={p.isBlocked ? '#f43f5e' : '#f59e0b'} />
+                          {/* 도착지 서클 노드 */}
+                          <circle cx={p.x2} cy={p.y2} r="4.5" fill={p.isBlocked ? '#f43f5e' : '#34d399'} />
+                        </g>
+                      ))}
+                    </svg>
+
+                    {/* 애니메이션 마칭 도츠 스타일 인젝션 */}
+                    <style>{`
+                      @keyframes march {
+                        to {
+                          stroke-dashoffset: -18;
+                        }
+                      }
+                    `}</style>
+
+                    {/* 배치된 가구 렌더링 레이어 */}
+                    <div className="absolute inset-0 z-20 pointer-events-none">
+                      {placedItems.map((item) => {
+                        const isSelected = item.id === selectedItemId;
+                        const actualSize = getRotatedSize(item.width, item.height, item.rotation);
+
+                        return (
+                          <div
+                            key={item.id}
+                            style={{
+                              left: item.x,
+                              top: item.y,
+                              width: item.width,
+                              height: item.height,
+                              transform: `rotate(${item.rotation}deg)`,
+                              transformOrigin: 'center'
+                            }}
+                            onMouseDown={(e) => handleStartDrag(e, item)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedItemId(item.id);
+                            }}
+                            className={`absolute border-2 rounded-xl flex flex-col items-center justify-center p-1 cursor-move select-none transition-all pointer-events-auto ${item.color} ${
+                              isSelected
+                                ? 'border-sky-400 ring-1 ring-sky-400/40 shadow-[0_0_15px_#38bdf8] z-30 scale-102'
+                                : 'border-white/50 shadow-md hover:border-slate-200'
+                            }`}
+                          >
+                            <span className="text-[9px] font-bold tracking-tight text-center truncate max-w-full leading-tight px-0.5">
+                              {item.name.replace('스마트 ', '').replace('홀로그램 ', '').replace('분자 ', '').replace('무중력 ', '').replace('식물형 ', '')}
+                            </span>
+                            <span className="text-[7px] text-slate-300 font-mono mt-0.5 font-light">
+                              {item.rotation % 180 === 0
+                                ? `${item.width / 100}x${item.height / 100}`
+                                : `${item.height / 100}x${item.width / 100}`}m
+                            </span>
+                            {/* 선택된 상태에서 회전 아이콘 표시 */}
+                            {isSelected && (
+                              <div className="absolute -top-1.5 -right-1.5 bg-sky-400 text-slate-950 p-0.5 rounded-full shadow-md">
+                                <RotateCw className="w-2 h-2" />
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                  </div>
+                </div>
+
+                {/* 가구 인터랙션 제어 패널 (선택 시에만 노출) */}
+                <div className="w-full max-w-[340px] mt-8 bg-[#1e293b]/30 border border-white/10 rounded-2xl p-4 shadow-md text-center">
+                  {selectedItemId ? (
+                    (() => {
+                       const selectedItem = placedItems.find(i => i.id === selectedItemId);
+                      if (!selectedItem) return null;
+
+                      return (
+                        <div className="space-y-3">
+                          <div className="flex items-center justify-between text-xs border-b border-white/10 pb-2">
+                            <span className="text-slate-400">선택한 가구</span>
+                            <span className="font-bold text-sky-400">{selectedItem.name}</span>
+                          </div>
+                          
+                          <div className="grid grid-cols-2 gap-3">
+                            <button
+                              onClick={handleRotateSelected}
+                              className="px-3 py-2 bg-sky-500/10 hover:bg-sky-500 hover:text-slate-950 border border-sky-500/20 text-sky-300 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
+                            >
+                              <RotateCw className="w-3.5 h-3.5" /> 회전 (90°)
+                            </button>
+                            <button
+                              onClick={handleDeleteSelected}
+                              className="px-3 py-2 bg-rose-500/10 hover:bg-rose-600 border border-rose-500/20 text-rose-300 hover:text-white rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" /> 삭제하기
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    <div className="text-xs text-slate-400 py-2.5 flex items-center justify-center gap-2">
+                      <Info className="w-4 h-4 text-sky-400/50" />
+                      <span>방 안의 가구를 클릭하면 회전 및 삭제할 수 있습니다.</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* 기술 교과 학습 도움말 가이드 */}
+                <div className="w-full max-w-[340px] mt-4 p-4 rounded-xl bg-[#1e293b]/20 border border-white/5 text-xs text-slate-400 leading-relaxed">
+                  <div className="font-bold text-slate-300 mb-1 flex items-center gap-1">
+                    <Info className="w-3.5 h-3.5 text-sky-400" /> 동선 분석 가이드:
+                  </div>
+                  방 안에는 <strong>문 ➔ 침대</strong>, <strong>문 ➔ 책상</strong>, <strong>침대 ➔ 창문(환기)</strong>을 잇는 3개의 생활 주 경로가 설정되어 있어요. 가구가 선을 가로막으면 선이 붉은색 점선으로 변하며 평점이 낮아집니다. 가구를 벽면 경계선에 부착해 통로를 시원하게 열어 주세요!
+                </div>
+
+              </div>
+
+              {/* 우측: 실시간 분석 및 피드백 점수판 (5 Cols) */}
+              <div className="md:col-span-5 flex flex-col gap-6">
+                
+                {/* 종합 평점 카드 */}
+                <div className="bg-[#1e293b]/30 border border-white/10 rounded-2xl p-5 shadow-lg">
+                  <h2 className="text-sm font-bold text-slate-200 flex items-center gap-1.5 mb-4 border-b border-white/10 pb-3">
+                    <Activity className="w-4 h-4 text-sky-400" /> 실시간 공간 동선 분석
+                  </h2>
+
+                  <div className="flex items-center gap-4 mb-5">
+                    
+                    {/* SVG 서클 도넛 진행률 */}
+                    <div className="relative w-24 h-24 flex items-center justify-center shrink-0">
+                      <svg className="absolute inset-0 w-full h-full -rotate-90">
+                        <circle cx="48" cy="48" r="40" fill="transparent" stroke="#0f172a" strokeWidth="7" />
+                        <circle
+                          cx="48"
+                          cy="48"
+                          r="40"
+                          fill="transparent"
+                          stroke={analysis.score >= 80 ? '#10b981' : analysis.score >= 50 ? '#38bdf8' : '#f43f5e'}
+                          strokeWidth="7"
+                          strokeDasharray="251"
+                          strokeDashoffset={251 - (251 * analysis.score) / 100}
+                          strokeLinecap="round"
+                          className="transition-all duration-500"
+                        />
+                      </svg>
+                      <div className="text-center">
+                        <div className="text-2xl font-black text-slate-100">{analysis.score}</div>
+                        <div className="text-[8px] text-slate-400 font-bold uppercase tracking-wider">Design Score</div>
+                      </div>
+                    </div>
+
+                    <div className="min-w-0">
+                      <div className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-extrabold mb-1.5 ${
+                        analysis.score >= 80
+                          ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                          : analysis.score >= 50
+                          ? 'bg-sky-500/10 text-sky-400 border border-sky-500/20'
+                          : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
+                      }`}>
+                        {analysis.score >= 85 ? '우수설계 (A등급)' : analysis.score >= 70 ? '보통설계 (B등급)' : analysis.score >= 40 ? '교정필요 (C등급)' : '재배치권고 (D등급)'}
+                      </div>
+                      <div className="text-xs text-slate-300">
+                        가구 점유율: <span className="font-mono font-bold text-sky-400">{analysis.areaOccupiedPercent}%</span>
+                      </div>
+                      <p className="text-[10px] text-slate-400 mt-1 leading-normal">
+                        주거 공간의 밀도, 출입방해, 가구 겹침 및 도보 경로 차단 여부를 종합 평가합니다.
+                      </p>
+                    </div>
+
+                  </div>
+
+                  {/* 세부 점검 항목 리스트 */}
+                  <div className="space-y-3 pt-3 border-t border-white/10">
+                    {analysis.checks.map((chk) => {
+                      const getCheckIcon = () => {
+                        if (chk.status === 'success') return <CheckCircle2 className="w-4 h-4 text-emerald-400" />;
+                        if (chk.status === 'warning') return <AlertTriangle className="w-4 h-4 text-amber-400" />;
+                        return <XCircle className="w-4 h-4 text-rose-400" />;
+                      };
+
+                      return (
+                        <div key={chk.id} className="flex items-start gap-2.5 text-xs">
+                          <div className="mt-0.5 shrink-0">{getCheckIcon()}</div>
+                          <div className="min-w-0">
+                            <div className="font-bold text-slate-200">{chk.label}</div>
+                            <p className="text-[10px] text-slate-400 leading-normal mt-0.5">
+                              {chk.description}
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                </div>
+
+                {/* AI 인공지능 공간 컨설팅 피드백 패널 */}
+                <div className="bg-[#1e293b]/30 border border-white/10 rounded-2xl p-5 shadow-lg">
+                  <div className="flex items-center justify-between mb-3.5 border-b border-white/10 pb-3">
+                    <h3 className="text-sm font-bold text-slate-200 flex items-center gap-1.5">
+                      <Brain className="w-4 h-4 text-sky-400" /> AI 공간 컨설팅 자문
+                    </h3>
+                    <button
+                      onClick={handleEvaluateLayout}
+                      disabled={isEvaluating || placedItems.length === 0}
+                      className="px-3 py-1 bg-sky-500 hover:bg-sky-400 disabled:bg-[#1e293b] disabled:text-slate-500 text-slate-950 rounded-lg text-[10px] font-bold transition flex items-center gap-1 cursor-pointer"
+                    >
+                      {isEvaluating ? '분석 중...' : '컨설팅 요청'}
+                    </button>
+                  </div>
+
+                  {aiFeedback ? (
+                    <div className="text-xs space-y-3 max-h-[220px] overflow-y-auto pr-1 leading-relaxed text-slate-300">
+                      {aiFeedback.split('###').filter(Boolean).map((section, idx) => {
+                        const lines = section.trim().split('\n');
+                        const title = lines[0];
+                        const content = lines.slice(1).join('\n');
+                        
+                        return (
+                          <div key={idx} className="bg-[#0f172a]/60 border border-white/5 p-3 rounded-xl">
+                            <div className="font-bold text-sky-300 mb-1.5 flex items-center gap-1 text-[11px]">
+                              {title}
+                            </div>
+                            <div className="text-[10px] text-slate-400 whitespace-pre-line leading-relaxed">
+                              {content}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="text-center py-6 text-xs text-slate-400 flex flex-col items-center justify-center gap-2">
+                      <Brain className="w-8 h-8 text-slate-700 animate-pulse" />
+                      <p>
+                        "컨설팅 요청"을 클릭하면 배치된 주거 평면도를 분석해 기술 수업 교과 맞춤 2035 첨단 기술 리포트를 남겨 드립니다.
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+              </div>
+
+            </div>
+
+          </div>
+        ) : (
+          /* ========================================================
+              독립형 HTML 다운로드 탭 (export)
+              ======================================================== */
+          <div className="max-w-4xl mx-auto bg-[#1e293b]/30 border border-white/10 rounded-2xl p-6 shadow-xl">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="p-2 rounded-xl bg-sky-500/10 border border-sky-400/20 text-sky-300">
+                <Download className="w-6 h-6" />
+              </div>
+              <div>
+                <h2 className="text-lg font-bold text-slate-200">중학교 수업 제출용 HTML 추출 및 파일 다운로드</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  현재 방 안에 배치한 가구 데이터가 고스란히 저장된 **단일 HTML 파일**을 즉각 추출합니다.
+                </p>
+              </div>
+            </div>
+
+            <div className="p-4 rounded-xl bg-slate-900/40 border border-white/10 text-xs text-slate-300 leading-relaxed mb-6 space-y-2">
+              <p>
+                <strong>💡 기술 수업 완료 제출 방법:</strong>
+              </p>
+              <ul className="list-disc list-inside space-y-1 pl-1">
+                <li>아래의 <span className="text-sky-400 font-bold">"독립실행형 HTML 파일 다운로드"</span> 버튼을 눌러 컴퓨터에 저장합니다.</li>
+                <li>다운로드 받은 HTML 파일은 인터넷 연결 유무에 상관없이 더블클릭하면 즉시 구동되어, 가구를 드래그하고 실시간 동선을 시각화할 수 있습니다!</li>
+                <li>그대로 담당 선생님께 파일 첨부로 전송하거나 학급 게시판에 제출하면 끝!</li>
+              </ul>
+            </div>
+
+            <div className="flex items-center justify-center gap-4 mb-8">
+              <button
+                onClick={handleDownloadFile}
+                className="px-5 py-3 bg-sky-400 hover:bg-sky-300 text-slate-950 rounded-xl text-xs font-bold flex items-center gap-2 shadow-[0_4px_15px_rgba(56,189,248,0.2)] transition cursor-pointer"
+              >
+                <Download className="w-4 h-4" /> 독립실행형 HTML 파일 다운로드
+              </button>
+              <button
+                onClick={handleCopyCode}
+                className="px-5 py-3 bg-slate-800 hover:bg-slate-700 border border-white/10 text-slate-300 rounded-xl text-xs font-bold flex items-center gap-2 transition cursor-pointer"
+              >
+                <Copy className="w-4 h-4" /> 전체 HTML 소스코드 복사
+              </button>
+            </div>
+
+            {/* 코드 미리보기 콘솔 */}
+            <div className="border border-white/10 rounded-xl overflow-hidden">
+              <div className="bg-[#1e293b]/60 px-4 py-2 text-[10px] font-mono text-slate-400 flex items-center justify-between border-b border-white/10">
+                <span>2035_future_room_simulator.html</span>
+                <span className="text-sky-400">HTML5 + CSS3 + TailwindCDN + VanillaJS</span>
+              </div>
+              <pre className="p-4 bg-slate-950 text-[10px] font-mono text-slate-500 overflow-x-auto max-h-[300px] leading-relaxed">
+                {singleHtmlCode}
+              </pre>
+            </div>
+          </div>
+        )}
+
+      </main>
+
+      <footer className="max-w-7xl mx-auto mt-16 text-center text-slate-500 text-[11px] border-t border-white/10 py-8">
+        2035 미래 1인 가구 주거 공간 시뮬레이터 • 기술과 교육이 만나는 미래 교실 실습 시스템 • Created with AI Studio Build
+      </footer>
+
+    </div>
+  );
+
+  // -------------------------------------------------------------
+  // 드래그 제어 전용 마우스 핸들러 (내부 도우미)
+  // -------------------------------------------------------------
+  function handleStartDrag(e: React.MouseEvent, item: PlacedFurniture) {
+    e.stopPropagation();
+    setDraggedId(item.id);
+    setSelectedItemId(item.id);
+
+    const rect = document.getElementById('room-canvas-container')?.getBoundingClientRect();
+    if (rect) {
+      setDragOffset({
+        x: e.clientX - rect.left - item.x,
+        y: e.clientY - rect.top - item.y
+      });
+    }
+  }
+}
